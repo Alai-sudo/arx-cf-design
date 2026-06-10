@@ -99,14 +99,15 @@ footer {
   <p class="lead">
     ACP-native agent interaction for PitchPilot: chat messages, agent actions,
     run lifecycle, assistant-produced files/images, and user image attachments now
-    flow through normalized ACP surfaces.
+    flow through normalized ACP surfaces, including resource links for
+    sandbox-accessible attachments.
   </p>
 
   <div class="meta">
     <span class="pill">Date: 2026-06-10</span>
     <span class="pill">Branch: feat/acp-frontend-timeline</span>
     <span class="pill">PR: pitchpilot-cf #163</span>
-    <span class="pill">Commit: 1081e72</span>
+    <span class="pill">Commit: 3dd192e</span>
   </div>
 
   <section>
@@ -117,6 +118,7 @@ footer {
       <li>Mapped ACP <code>agent_message_chunk</code> content arrays into conversational text plus separate file/image cards.</li>
       <li>Rendered ACP file/image content through the existing ChatPanel file-card path, including inline image previews for direct URLs or data URLs.</li>
       <li>Converted persisted user chat image attachments into ACP <code>image</code> prompt blocks before launching the sandbox agent.</li>
+      <li>Staged persisted chat attachments into the sandbox <code>inbox/</code> directory and added ACP <code>resource_link</code> prompt blocks with <code>file://</code> URIs.</li>
       <li>Preserved existing user upload UI, message storage shape, and legacy stdin engine behavior.</li>
     </ul>
   </section>
@@ -137,10 +139,10 @@ footer {
   <section>
     <h2>Known Boundary</h2>
     <p>
-      The implemented backend conversion currently applies to persisted chat image
-      attachments, which are the only MIME types accepted by the chat attachment upload
-      endpoint. General non-image files continue to use the existing context-file and
-      <code>[REF:file]</code> mechanisms.
+      The implemented backend conversion emits <code>resource_link</code> for all
+      persisted chat attachments accepted by the upload endpoint, and emits an additional
+      <code>image</code> block for image MIME types. General non-chat context files continue
+      to use the existing context-file and <code>[REF:file]</code> mechanisms.
     </p>
   </section>
 
