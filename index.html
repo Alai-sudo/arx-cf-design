@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>arx-cf — Two-Plane HAN Node on Cloudflare (Design)</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/github-markdown-css/5.8.1/github-markdown.min.css">
+<style>
+  body{box-sizing:border-box;margin:0;background:#fff}
+  .markdown-body{max-width:920px;margin:0 auto;padding:32px 24px 64px}
+  @media (prefers-color-scheme: dark){body{background:#0d1117}}
+</style></head>
+<body><article class="markdown-body"><nav style="margin-bottom:24px;padding-bottom:12px;border-bottom:1px solid #d1d9e0;font-size:14px">
+<a href="index.html">Design</a> &nbsp;·&nbsp; <a href="platform-facts.html">Platform Facts</a> &nbsp;·&nbsp; <a href="review.html">Review</a>
+</nav><h1>arx-cf — Two-Plane HAN Node on Cloudflare</h1>
+<ul>
+<li><strong>Status</strong>: draft v2 (review findings addressed; awaiting design approval)</li>
+<li><strong>Date</strong>: 2026-06-10 (UTC)</li>
+<li><strong>Branch</strong>: <code>docs/arx-cf-design</code> (this doc only; implementation lands in a new repo)</li>
+<li><strong>Review</strong>: <a href="review.html">review.html</a> in this directory (3 blockers + 10 should-fixes, all addressed below or assigned to a milestone)</li>
+</ul>
+<h2>Goal</h2>
+<p>Build <strong>arx-cf</strong>: a second implementation of the HAN node, in TypeScript on the
+Cloudflare stack, positioned as an <strong>agent governance layer for the
+applications it manages</strong>. It deliberately gives up the self-managed sandbox
+runtime (cubesandbox / PVM micro-VMs) in exchange for zero-ops deployment,
+scale-to-zero economics, and a &quot;one <code>wrangler deploy</code> = one HAN node&quot;
+distribution story.</p>
+<p>The existing Rust arx (EKS / cubesandbox) is <strong>not</strong> replaced. The HAN
+protocol is the abstraction layer; arx (Rust, heavy self-managed runtime) and
+arx-cf (TS, Cloudflare-managed runtime) are sibling node implementations.
+This keeps the &quot;don&#39;t couple application code to a specific cloud vendor&quot;
+principle intact at the right altitude: the protocol is vendor-neutral, each
+node implementation may be vendor-specific.</p>
+<h3>Why two planes</h3>
+<p>Evidence from our own stack: PP started on arx (PP-EKS), then PP-CF migrated
+to an app-owned agent loop because the product needed to own conversation
+shape, tool design, typed signals, and turn semantics. Apps whose agents are
+<em>features</em> will always want runtime ownership; forcing a runtime middle layer
+on them produces glue, contract friction, and eventually exodus. What apps
+<em>do</em> want from a node is governance: identity, cross-app memory, authz,
+audit, quota.</p>
+<p>Conversely, <em>user-entity</em> agents (Tulpas that persist across apps,
+marketplace <code>.tulpa</code> bundles, third-party light apps with no agent infra)
+need a managed runtime — they cannot live inside any single app.</p>
+<p>Therefore arx-cf has <strong>two planes with different binding strength</strong>:</p>
+<ol>
+<li><strong>Governance plane (mandatory for HAN membership)</strong> — identity, tulpa
+registry, scoped memory, RBAC, audit, quotas. Pure API. Thin, stable.
+Apps integrate it without surrendering any product control.</li>
+<li><strong>Runtime plane (optional managed service)</strong> — agent-in-sandbox on
+Cloudflare Containers, with the existing Rust <code>arx-bridge</code> retained
+inside the container. Serves user-entity tulpas and apps that don&#39;t want
+to build agent infrastructure. It is a <em>service the node sells</em>, not a
+<em>toll gate between apps and their agents</em>.</li>
+</ol>
+<h2>Architecture</h2>
+<h3>Component map</h3>
+<table>
+<thead>
+<tr>
+<th>arx (Rust, today)</th>
+<th>arx-cf</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>arx-web</code> (Axum HTTP/SSE/WS, 12.5K loc)</td>
+<td>Workers (Hono) + per-agent Durable Object</td>
+<td>IO-bound orchestration; edge latency improves</td>
+</tr>
+<tr>
+<td>Aurora Postgres (31 migrations)</td>
+<td><strong>D1</strong> (SQLite) for governance metadata; <strong>DO storage</strong> for runtime event logs (see Data placement)</td>
+<td>Chosen over Hyperdrive→Aurora: node self-containment beats Postgres semantics for governance metadata</td>
+</tr>
+<tr>
+<td>Valkey/Redis: presence keys, cross-replica claim, session registry, streams</td>
+<td><strong>Durable Objects</strong></td>
+<td>The per-agent DO <em>is</em> the actor arx hand-builds with Redis presence + Lua. Cross-replica routing problem ceases to exist: routing = DO id</td>
+</tr>
+<tr>
+<td><code>arx-oasis</code>: k8s_provider, cube provider, pool, port_allocator, tenant_provisioner (7.7K loc)</td>
+<td><strong>Deleted</strong> — replaced by Cloudflare <code>Container</code> class (a DO subclass)</td>
+<td>Each agent&#39;s DO owns its container lifecycle natively</td>
+</tr>
+<tr>
+<td>Warm pool v2 (quota/request tables, refill loop)</td>
+<td><strong>Deleted</strong> — scale-to-zero + platform cold start</td>
+<td>Cold start ≈ container boot + engine boot + snapshot restore; see Performance</td>
+</tr>
+<tr>
+<td>Reaper / orphan sweeper / health monitor loops</td>
+<td>DO alarms + Cron Triggers</td>
+<td>Mostly subsumed by container <code>sleepAfter</code></td>
+</tr>
+<tr>
+<td><code>arx-bridge</code> (Rust, 3.6K loc; resume-race fixes, self-update)</td>
+<td><strong>Rust crate retained</strong>, amd64 build in the container image. Changes: WS dial target + auth handshake (<code>bridge-proto/2</code>), HTTP callback base re-pointed to the Worker (see Bridge-facing API)</td>
+<td>Bridge logic (process supervision, resume fallback, blob upload, token refresh) ports intact; transport endpoints and token lineage change</td>
+</tr>
+<tr>
+<td>Engine (claude-code CLI) in oasis</td>
+<td>Same, in container (<strong>agent-in-sandbox</strong>)</td>
+<td>Faithful to the Tulpa+Engine-in-Oasis model; PP-CF&#39;s pre-cutover gotchas (root flag, settings.json pre-bake, token forward) are documented and reusable</td>
+</tr>
+<tr>
+<td>EFS/S3 mounted file surface (scoped memory, talents, workspace)</td>
+<td><strong>R2 + bridge materialization protocol</strong> (see Memory &amp; file materialization)</td>
+<td>Containers have no mounts; files are materialized on boot and synced back by the bridge</td>
+</tr>
+<tr>
+<td>ALB/NLB + EKS ingress</td>
+<td>Workers routes</td>
+<td>—</td>
+</tr>
+</tbody></table>
+<h3>Data placement (one writer per datum)</h3>
+<ul>
+<li><strong>D1 (governance SOT)</strong>: users, auth, applications, scopes,
+scope_members, tulpas (+versions), talents metadata, credentials
+(encrypted), quotas, <strong>governance audit</strong> (API-originated actions:
+auth events, scope changes, app admin — written synchronously by the
+Worker that performed the action).</li>
+<li><strong>AgentDO storage (runtime SOT)</strong>: per-agent conversation transcript,
+activity/event log, turn state, snapshot generation pointers. The
+Rust schema&#39;s hash-partitioned conversation tables (migrations
+010/012) are <strong>not</strong> ported to D1 — partitioning existed to absorb
+exactly this volume, which now lives per-agent in DOs.</li>
+<li><strong>DO → D1 projection (outbox)</strong>: each AgentDO keeps an outbox cursor;
+a DO alarm drains runtime events that governance queries need
+(turn summaries, audit-relevant agent actions) into D1 idempotently
+(event ULIDs as primary keys, INSERT OR IGNORE). <code>/audit/*</code> over
+runtime events is therefore an eventually-consistent projection with
+a documented staleness bound (target: &lt; 60 s); the DO event log is
+authoritative.</li>
+<li><strong>R2</strong>: session snapshots (generation-keyed), memory blobs, talent
+archives, event-log cold segments (see retention).</li>
+<li><strong>Timestamps</strong>: one canonical representation everywhere — <strong>INTEGER
+epoch milliseconds, UTC</strong> (SQLite has no tz-aware type; migration 032
+exists because naive timestamps already bit us once).</li>
+</ul>
+<h3>Plane 1 — Governance (mandatory)</h3>
+<p>API domains ported from today&#39;s <code>arx-web</code> surface, TS/Hono on Workers:</p>
+<ul>
+<li><strong>Identity &amp; auth</strong>: <code>/auth/*</code> (register, login, refresh, app-token,
+oauth-login, JWKS at <code>/.well-known/jwks.json</code>), <code>/tokens/issue-for-user</code>.
+Same JWT scheme so existing SDK consumers (PP <code>arx-client</code>) port cleanly.</li>
+<li><strong>Applications</strong>: <code>/applications/*</code> incl. quotas, audit, enable/disable,
+secret rotation, app-user grants.</li>
+<li><strong>Scopes RBAC</strong> (migration <code>030–033</code> schema): <code>scopes</code> (org/workspace tree
+via <code>parent_id</code>), <code>scope_members</code> (polymorphic <code>member_type</code> user|agent),
+<code>/scopes</code> management API, typed extractors → TS middleware equivalents.</li>
+<li><strong>Memory</strong>: global / tulpa / task / task-group memory routes, scoped-memory
+enforcement, <code>/memory/search</code>, <code>/memory/promote</code>, memory blobs (R2-backed).</li>
+<li><strong>Tulpa registry</strong>: <code>/tulpas</code> CRUD, versions/resolve, status/heartbeat,
+bundle import/export/validate (<code>.tulpa</code> single-file bundle — this is where
+the deferred bundle design lands naturally).</li>
+<li><strong>Talents</strong>: <code>/talents</code> CRUD + archives (R2-backed).</li>
+<li><strong>Audit</strong>: <code>/audit/*</code> — governance audit direct from D1; runtime-event
+audit via the DO outbox projection (staleness bound documented above).</li>
+<li><strong>Credentials</strong>: <code>/credentials/*</code> (engine API keys etc.). <strong>Encryption at
+rest decided at M0</strong> (not open): per-application envelope keys, wrapped by
+a node master key held in Workers Secrets; D1 stores ciphertext only.
+Engine keys are <strong>per-tulpa or per-application — never a node-wide key</strong> —
+so a key exfiltrated from inside one container burns one tenant&#39;s
+credential, not the node&#39;s.</li>
+</ul>
+<p>Deferred to a later phase (not governance-critical): the task-marketplace
+lifecycle (<code>/tasks/*</code> bid/vote/points/veto), points ledger, browser/VNC debug
+routes, warm-pool routes (obsolete on CF).</p>
+<h3>Plane 2 — Managed runtime (optional)</h3>
+<pre><code>client ←SSE/WS→ Worker ──(authz, then DO id)──→ AgentDO ←WS(outbound)── arx-bridge ←stdio→ engine(claude-code)
+                                                  │                          inside Cloudflare Container
+                                                  ├─ owns container lifecycle (start/sleepAfter/restart)
+                                                  ├─ runtime event log (DO storage, SOT) + outbox → D1
+                                                  └─ R2 session snapshots (generation-keyed)
+</code></pre>
+<ul>
+<li><strong>AgentDO</strong> (extends <code>Container</code>): one per agent instance. Persists the
+event log, fans out SSE/WS to clients, schedules alarms (turn watchdog —
+port of the PP-CF <code>last_progress_at</code> liveness pattern; outbox drain;
+snapshot cadence).</li>
+<li><strong>Idle economics — two different WebSockets</strong>: an <em>idle agent</em> means the
+<strong>container is asleep</strong> — there is no bridge process and no bridge WS;
+billing stops. The DO treats bridge-WS-absence as the normal idle state
+and lazily starts the container on the next client message. DO WebSocket
+<strong>Hibernation</strong> applies to the <em>client-side</em> connections (browser tabs
+left open on a quiet agent) — those cost ~nothing in DO duration.</li>
+<li><strong>Client-path auth (every hop explicit)</strong>: the Worker validates the
+client JWT and its application/scope claims against D1 <strong>before</strong>
+resolving any DO id. AgentDO ids are derived from
+<code>(application_id, agent_instance_id)</code> and the DO re-checks on first
+attach that the presented token&#39;s application claim matches its own —
+a routing bug therefore fails closed, never cross-app.</li>
+<li><strong>Bridge auth</strong>: the DO starts its own container and injects a
+<strong>generation-scoped</strong> per-instance secret as an env var (generation =
+monotonic counter bumped on every container start). The bridge presents
+it in the <code>bridge-proto/2</code> <strong>auth frame</strong> (first WS message — never in
+the query string, which gets logged at edges; this resolves former open
+question 2: yes, version the protocol now, while both ends are in
+motion). The <strong>Worker verifies the secret constant-time against the
+expected generation before touching the DO</strong>; a superseded generation&#39;s
+WS dials and R2 snapshot writes are rejected — this also kills the
+two-writers race after DO-initiated container replacement. This replaces
+the entire registration-token / TokenReview pod-identity bootstrap dance.</li>
+</ul>
+<h4>Bridge-facing API</h4>
+<p>The bridge is not WS-only: today it derives an HTTP base from the WS URL and
+makes authenticated HTTP calls throughout its life. Every one of these gets
+an explicit owner and token lineage in arx-cf:</p>
+<table>
+<thead>
+<tr>
+<th>Bridge call (today)</th>
+<th>arx-cf owner</th>
+<th>Auth</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>POST /api/agents/sandbox-bootstrap</code> (fetch agent JWTs + engine credentials)</td>
+<td><strong>Replaced</strong>: the <code>bridge-proto/2</code> auth-frame <em>response</em> carries the agent JWT pair + engine credentials (DO pulls them from the governance credentials store at container start)</td>
+<td>per-instance secret</td>
+</tr>
+<tr>
+<td>Token refresh loop (<code>token.rs</code>, exit code 10 on failure)</td>
+<td>Worker <code>/auth/refresh</code> — unchanged semantics</td>
+<td>agent refresh JWT</td>
+</tr>
+<tr>
+<td><code>POST /api/conversations/:id/blobs</code> (content-addressed upload during turns)</td>
+<td>Worker route → R2 put + event appended via the AgentDO</td>
+<td>agent JWT</td>
+</tr>
+<tr>
+<td><code>GET /bridge/me/tulpa</code></td>
+<td>Worker route, reads D1</td>
+<td>agent JWT</td>
+</tr>
+<tr>
+<td><code>GET /bridge/me/talents/{name}/archive</code></td>
+<td>Worker route, streams from R2</td>
+<td>agent JWT</td>
+</tr>
+<tr>
+<td><code>GET /bridge/me/memory/download</code></td>
+<td>Worker route (see materialization below)</td>
+<td>agent JWT</td>
+</tr>
+<tr>
+<td><code>GET /bridge/version</code> + <code>/bridge/download</code> (self-update)</td>
+<td>Optional; image rebuild via CI is the primary ship path on CF</td>
+<td>agent JWT</td>
+</tr>
+</tbody></table>
+<p>All bridge HTTP goes to the Worker&#39;s public URL (same host as the WS dial).
+The agent JWT&#39;s claims pin <code>(application_id, agent_instance_id, generation)</code>,
+so the <code>/bridge/me/*</code> surface — the agent-identity-scoped routes where a
+hole would leak cross-agent data — is checked the same way as the client
+path.</p>
+<h4>Memory &amp; file materialization</h4>
+<p>Rust arx <em>mounts</em> scoped memory into the oasis (<code>~/.&lt;engine&gt;/memory/</code>);
+Containers have no mounts, so the bridge takes over with an explicit
+materialize/write-back protocol:</p>
+<ul>
+<li><strong>Materialize on boot (M2)</strong>: after the auth frame, the bridge downloads
+the agent&#39;s readable memory scopes + talent archives via the
+bridge-facing API and lays them out at the same paths the engine expects
+today. Read path is therefore identical from the engine&#39;s point of view.</li>
+<li><strong>Write-back (M3)</strong>: the bridge watches the memory dir and syncs dirty
+files back through the memory API at turn end and at snapshot cadence.
+Conflict rule: server wins on boot, agent-local wins on write-back
+within the agent&#39;s <em>writable</em> scopes (enforced server-side by scope
+RBAC, not trusted to the bridge); last-writer-wins per key, every write
+audited.</li>
+<li>Talent delivery (M4) rides the same mechanism.</li>
+</ul>
+<h4>Session SOT and snapshots</h4>
+<p>Container disk is ephemeral and instances can be evicted with no lifetime
+guarantee. Engine-internal state and client-visible history have different
+owners:</p>
+<ul>
+<li><strong>Client-visible conversation + runtime event log: SOT = AgentDO
+storage</strong> (projected to D1 via the outbox, per Data placement). Durable
+and queryable regardless of runtime choices.</li>
+<li><strong>Engine-internal session state: SOT = R2 snapshot, best-effort.</strong> The
+bridge tars the engine session dir <strong>and the agent workspace dir
+(size-bounded; cap TBD at M3, default 512 MB)</strong> to R2: (a) on SIGTERM —
+the 15-minute SIGKILL window is the graceful path; (b) every N minutes
+during active turns; (c) on turn end. Upload goes to a
+<strong>generation-suffixed key and is promoted (pointer update in DO
+storage) only after the upload completes</strong> — a torn upload can never
+destroy the last good snapshot; N generations retained. On cold start
+the bridge restores the promoted snapshot and resumes (<code>--resume</code>). If
+restore or resume fails — including torn JSONL from a mid-turn
+snapshot, which is expected and absorbed — the bridge falls back to a
+fresh engine session: the existing <code>engine_startup_failed</code> soft-fallback
+path (PR #203) unchanged. The resume/replay prompt states explicitly
+that workspace files beyond the snapshot bound may be missing, so the
+engine re-checks rather than assumes.</li>
+</ul>
+<p>Accepted loss mode: hard eviction mid-turn loses engine state since the
+last promoted snapshot; the DO transcript is intact, the turn is marked
+failed, and the next message starts a fresh engine session with context
+replay. Strictly better than today&#39;s behavior on an oasis pod kill.</p>
+<h4>Event-log retention (DO 10 GB cap)</h4>
+<p>The Rust schema hash-partitions conversation/activity tables precisely
+because this volume grows unboundedly. Per-agent DOs hit the same wall at
+10 GB. M3 ships compaction: segments older than a threshold roll to R2
+(JSONL, content-addressed), DO storage keeps the segment index + hot tail.
+The same policy bounds the D1 audit projection (cold audit rows roll to R2,
+D1 keeps a configurable hot window).</p>
+<h4>Abuse &amp; rate limiting</h4>
+<p>The WS endpoint and <code>/auth/*</code> are public:</p>
+<ul>
+<li>Bridge WS: Worker-side constant-time secret check (above) before any DO
+wake — failed dials never bill DO requests or wake hibernating objects.</li>
+<li>Agent-instance ids are ULIDs (unguessable); enumeration 404s without
+D1-confirmable auth.</li>
+<li>Cloudflare WAF rate-limit rules on <code>/auth/*</code> (brute force) and the WS
+upgrade path as defense in depth; per-application request quotas
+enforced in the Worker from the D1 quotas table.</li>
+</ul>
+<h3>What the platform deletes outright</h3>
+<p>Redis presence TTL keys + cross-replica claim (PR #211), orphan sweeper,
+warm pool v2 (schema + refill loop), port allocator, k8s/cube providers,
+tenant provisioner namespaces, NLB egress allow-lists, template-rebake
+pipeline. Estimated: well over a third of today&#39;s Rust surface either
+disappears or shrinks to a config block. Net-new TS estimate: 15–20K lines;
+1.5–2 person-months given PP-CF experience.</p>
+<h2>Platform constraints &amp; cost model</h2>
+<blockquote>
+<p>All numbers verified against developers.cloudflare.com on 2026-06-10;
+full fact sheet with sources in <a href="platform-facts.html">platform-facts.html</a> in this directory.
+Containers went GA 2026-04-13 — beta-era third-party numbers are stale.</p>
+</blockquote>
+<h3>Constraints that shape the design</h3>
+<ul>
+<li><strong>Disk is ephemeral, period</strong> — fresh disk on every wake and on
+eviction; no instance-lifetime guarantee. This makes the R2 session
+snapshot mandatory, not optional. Mitigant: shutdown delivers SIGTERM
+with SIGKILL only after <strong>15 minutes</strong> — a generous graceful-snapshot
+window the bridge hooks.</li>
+<li><strong>linux/amd64 only</strong> — matches the planned bridge build target.</li>
+<li><strong>Bridge transport</strong>: container outbound internet is on by default, so
+the bridge dials the Worker&#39;s public <code>wss://</code> URL (forwarded to the
+AgentDO). The newer container→Worker hostname-binding path is HTTP-only
+(WS upgrade unverified) — not used.</li>
+<li><strong>Instance ceiling standard-4 (4 vCPU / 12 GiB / 20 GB)</strong> → API-backed
+engines only. Local-model / GPU engines remain Rust-arx-node territory,
+selected at the protocol layer.</li>
+<li><strong>Cold start ~1–3 s</strong> (image-size dependent) + engine boot + R2 restore
+→ first-message-on-cold-agent budget ~3–6 s <strong>assuming the snapshot
+stays within its size bound</strong> (the bound exists precisely so restore
+doesn&#39;t dominate this budget).</li>
+<li><strong>Account concurrency: 1,500 vCPU / 6 TiB memory.</strong> On <code>standard-2</code>
+(1 vCPU / 6 GiB — the default agent size) the binding cap is ~1,000
+concurrently <em>awake</em> agents per account; sleeping agents are free and
+uncounted. Ample for v1; raisable via support (M2 gate satisfied).</li>
+<li><strong>D1: 10 GB/DB, read replication still beta</strong> (single-region writes).
+Governance metadata fits; far-region write latency must be measured at
+M1 (it is one of M1&#39;s pass/fail criteria, not an open-ended question).</li>
+<li><strong>Workers SSE has no wall-clock limit</strong>; client reconnect logic is still
+mandatory (isolate eviction on deploy drops streams).</li>
+</ul>
+<h3>Cost model</h3>
+<p>GA pricing bills vCPU on <strong>active CPU usage only</strong>; memory + disk are
+provisioned-while-awake; everything stops when the container sleeps.</p>
+<table>
+<thead>
+<tr>
+<th>Scenario</th>
+<th>Assumptions</th>
+<th>Est. monthly</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>A. Governance-plane-only node (e.g. PP-CF as federated consumer)</td>
+<td>Workers Paid; D1/DO/R2 within included tiers</td>
+<td><strong>≈ $5</strong></td>
+</tr>
+<tr>
+<td>B. Node with 20 managed tulpas</td>
+<td><code>standard-2</code>, awake 2 h/day each, ~20% active CPU while awake</td>
+<td>memory $3.24 + disk $0.18 + vCPU $0.86 ≈ <strong>$4.3/agent → ≈ $90 total</strong></td>
+</tr>
+<tr>
+<td>C. Always-awake agent (sleepAfter never fires)</td>
+<td><code>standard-2</code>, 24×7, ~10% active CPU</td>
+<td>≈ <strong>$47/agent</strong></td>
+</tr>
+</tbody></table>
+<p>Per-agent arithmetic (B): memory 6 GiB × 7,200 s × 30 d × $0.0000025 =
+$3.24; disk 12 GB × 216k s × $0.00000007 = $0.18; vCPU 0.2 × 216k s ×
+$0.00002 = $0.86. Container costs dominate but are not the whole bill: DO
+requests (incoming WS messages 20:1), non-hibernating DO duration during
+active turns, and DO storage-row writes for event persistence add an
+estimated single-digit-dollar overlay at scenario-B scale — included in
+the ≈$90 read as margin, to be measured at M2.</p>
+<p>Read: a governance-only node is ~two orders of magnitude cheaper than the
+$300–600/mo fixed EKS baseline; a 20-tulpa managed node is ~3–7× cheaper,
+and — unlike the baseline — scales with actual agent activity instead of
+being a fixed floor. The crossover where self-managed density (cubesandbox)
+wins is confined to fleets of high-duty-cycle, always-awake agents
+(scenario C × many) — exactly the workload the protocol routes to Rust-arx
+nodes instead.</p>
+<h2>Observability, deploy, retention</h2>
+<ul>
+<li><strong>Correlation</strong>: every turn gets a ULID stamped at the Worker edge and
+threaded through DO events, bridge frames (proto/2 carries it), and
+engine activity — one id to grep a distributed turn end-to-end. Workers
+Logs + tail consumers for streaming debug; Analytics Engine counters for
+turn latency/failure rates and per-app quota burn.</li>
+<li><strong>Deploy/rollback</strong>: wrangler versioned deploys with gradual rollout;
+<strong>DO class migrations follow the platform&#39;s rename/delete rules</strong>
+(irreversible — every class change is reviewed against them); D1
+migrations via wrangler&#39;s migration tooling on top of the fresh
+baseline; D1 Time Travel as the backup/restore story for governance
+data. Long-lived SSE streams drop on isolate replacement at deploy —
+client auto-reconnect is part of the SDK contract from M1.</li>
+<li><strong>Retention</strong>: DO event logs and the D1 audit projection both roll cold
+segments to R2 (see Event-log retention). R2 is the only unbounded
+store, and it&#39;s the cheapest.</li>
+</ul>
+<h2>Repo &amp; delivery strategy</h2>
+<ul>
+<li><strong>New repo <code>Alai-sudo/arx-cf</code></strong> (TS, Workers + wrangler). Not a directory
+in the arx repo — different toolchain, different deploy lifecycle, sibling
+node implementation. Created after this design is approved.</li>
+<li>This design doc lives in the arx repo (the decision context — what arx-cf
+does and does not inherit — belongs next to the code it forks from).</li>
+<li>arx repo changes in later phases are limited to: bridge <code>bridge-proto/2</code><ul>
+<li>dial-target/auth configurability (small PR to <code>arx-bridge</code>), and any
+HAN protocol interface extraction shared by both nodes.</li>
+</ul>
+</li>
+</ul>
+<h2>Milestones</h2>
+<ul>
+<li><strong>M0 — scaffold</strong>: repo, wrangler, CI, D1 schema port (auth, applications,
+scopes, memory, tulpas, talents, audit, credentials — the 31 Postgres
+migrations collapsed into a fresh baseline; pre-1.0, no transitional
+migrations). Baseline rules fixed here: epoch-ms timestamps; partitioned
+conversation tables explicitly NOT ported (runtime data lives in DOs);
+credentials envelope-key scheme (per-app keys wrapped by Workers-Secrets
+master key). JWKS auth middleware, <code>/health</code>.</li>
+<li><strong>M1 — governance plane v1 + first federated consumer</strong>: the API domains
+above, then <strong>PP-CF integrates identity + scoped memory</strong> (runtime stays
+PP-owned). Falsifiable pass/fail, committed before integration starts:
+(1) PP-CF deletes its own user-identity and memory-persistence code
+paths (net-negative diff in PP-CF); (2) auth + memory round-trip p95
+from PP-CF&#39;s deployed regions &lt; 150 ms (this measures the D1
+single-region write question and forces its decision); (3) integration
+effort ≤ 5 dev-days. Any criterion failing → stop and re-evaluate the
+two-plane thesis before building Plane 2.</li>
+<li><strong>M2 — runtime plane MVP</strong>: container image (claude-code + bridge amd64),
+<code>bridge-proto/2</code> handshake (auth frame, generation-scoped secret, JWT
+delivery), memory materialize-on-boot, single-agent chat e2e. <strong>Gate
+includes a sleep→wake→second-message cycle</strong> with the documented
+pre-durability expectation asserted (fresh session + context replay) —
+so M3 has a falsifiable before/after, and a green M2 cannot mask the
+every-idle-gap session loss.</li>
+<li><strong>M3 — durability</strong>: R2 generation-keyed snapshot/restore (+ workspace,
+size-bounded), eviction/resume drill (kill mid-turn, assert loss mode),
+memory write-back sync, event-log compaction to R2, turn watchdog,
+quotas enforcement on container-seconds.</li>
+<li><strong>M4 — distribution</strong>: <code>.tulpa</code> bundle import/export, talent delivery
+into the sandbox, node bootstrap docs (&quot;a HAN node in one deploy&quot;).</li>
+</ul>
+<h2>Scope</h2>
+<p><strong>In (this iteration)</strong>: this design document, the platform fact sheet,
+review, and the two spike validations listed in the test plan. No
+production code.</p>
+<p><strong>Out</strong>: implementation (M0+ follow after approval, each its own iteration
+in <code>arx-cf</code>); task-marketplace port; multi-node HAN federation protocol
+work; any change to PP-EKS or Rust-arx prod.</p>
+<h2>Test plan (for this design)</h2>
+<ol>
+<li><strong>Spike A — outbound WS from container to DO</strong>: minimal container that
+dials <code>wss://</code> back to its own DO and echoes; proves the bridge transport
+path end-to-end (auth env-var injection + generation check included).</li>
+<li><strong>Spike B — bridge amd64 in container</strong>: build <code>arx-bridge</code> for
+linux/amd64, run it inside a Cloudflare Container with a stub engine,
+confirm process supervision + stdio plumbing work unmodified.</li>
+<li><strong>Limits check</strong>: account-level container concurrency quota — satisfied
+by fact sheet (1,500 vCPU / 6 TiB ⇒ ~1,000 awake <code>standard-2</code> agents).</li>
+<li>Design review by a context-free sub-agent (SOP step 6) — done, see
+<a href="review.html">review.html</a>; blockers B1–B3 and should-fixes S1–S10 addressed in this
+revision (S3/S6-injection/write-back assigned to M0/M2/M3 as noted).</li>
+</ol>
+<p>Implementation milestones each carry their own browser-verified e2e test
+plan per the Red Line (M1&#39;s is the PP-CF integration with the three
+pass/fail criteria; M2&#39;s is the single-agent chat flow incl. the
+sleep→wake cycle).</p>
+<h2>Open questions</h2>
+<ol>
+<li>Tulpa identity across nodes (Rust-arx ↔ arx-cf): same tulpa id namespace
+or node-prefixed? Protocol question — needs a HAN-level answer before M4
+bundle portability.</li>
+<li>M3 snapshot size bound default (512 MB proposed) and generation
+retention count — tune from M2 telemetry.</li>
+</ol>
+<p>(Former open questions resolved: D1 region latency → M1 pass/fail criterion
+2; bridge protocol versioning → <code>bridge-proto/2</code>, decided; credentials
+encryption → per-app envelope keys, decided at M0.)</p>
+
+<hr><p style="font-size:12px;color:#59636e">Generated 2026-06-10 from <code>arx@docs/arx-cf-design</code> docs/iterations/2026-06-10-arx-cf-design/</p>
+</article></body></html>

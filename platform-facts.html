@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Cloudflare Platform Fact Sheet</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/github-markdown-css/5.8.1/github-markdown.min.css">
+<style>
+  body{box-sizing:border-box;margin:0;background:#fff}
+  .markdown-body{max-width:920px;margin:0 auto;padding:32px 24px 64px}
+  @media (prefers-color-scheme: dark){body{background:#0d1117}}
+</style></head>
+<body><article class="markdown-body"><nav style="margin-bottom:24px;padding-bottom:12px;border-bottom:1px solid #d1d9e0;font-size:14px">
+<a href="index.html">Design</a> &nbsp;·&nbsp; <a href="platform-facts.html">Platform Facts</a> &nbsp;·&nbsp; <a href="review.html">Review</a>
+</nav><h1>Cloudflare Platform Fact Sheet</h1>
+<p>Verified live against developers.cloudflare.com on <strong>2026-06-10</strong>.
+Cloudflare Containers + Sandbox SDK went <strong>GA on 2026-04-13</strong>; most
+third-party blog posts predate GA and quote stale beta limits/pricing.</p>
+<h2>Containers</h2>
+<p>Workers Paid plan required; no free tier.</p>
+<h3>Instance types</h3>
+<table>
+<thead>
+<tr>
+<th>Type</th>
+<th>vCPU</th>
+<th>Memory</th>
+<th>Disk</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>lite</td>
+<td>1/16</td>
+<td>256 MiB</td>
+<td>2 GB</td>
+</tr>
+<tr>
+<td>basic</td>
+<td>1/4</td>
+<td>1 GiB</td>
+<td>4 GB</td>
+</tr>
+<tr>
+<td>standard-1</td>
+<td>1/2</td>
+<td>4 GiB</td>
+<td>8 GB</td>
+</tr>
+<tr>
+<td>standard-2</td>
+<td>1</td>
+<td>6 GiB</td>
+<td>12 GB</td>
+</tr>
+<tr>
+<td>standard-3</td>
+<td>2</td>
+<td>8 GiB</td>
+<td>16 GB</td>
+</tr>
+<tr>
+<td>standard-4</td>
+<td>4</td>
+<td>12 GiB</td>
+<td>20 GB</td>
+</tr>
+</tbody></table>
+<p>Larger sizes only via Cloudflare support (custom configurations).</p>
+<h3>Pricing</h3>
+<ul>
+<li>vCPU: <strong>$0.000020 / vCPU-s, billed on ACTIVE CPU usage only</strong> (GA
+active-CPU pricing; pre-GA allocated-vCPU billing is obsolete).
+375 vCPU-min/mo included.</li>
+<li>Memory: <strong>$0.0000025 / GiB-s</strong>, provisioned, wall-clock while running.
+25 GiB-hr/mo included.</li>
+<li>Disk: <strong>$0.00000007 / GB-s</strong>, provisioned, wall-clock. 200 GB-hr/mo incl.</li>
+<li><strong>Billing stops entirely while asleep</strong> (scale to zero).</li>
+<li>Egress: NA/EU $0.025/GB (1 TB/mo incl.); Oceania/KR/TW $0.05/GB
+(500 GB incl.); rest $0.04/GB (500 GB incl.).</li>
+</ul>
+<h3>Limits &amp; runtime behavior</h3>
+<ul>
+<li>Account concurrency: <strong>1,500 vCPU / 6 TiB memory / 30 TB disk</strong>
+concurrent; 50 GB total image storage. No per-instance-count cap
+documented — resource-bounded. Higher via support.</li>
+<li>Cold start: <strong>~1–3 s</strong>, image-size dependent.</li>
+<li><code>sleepAfter</code> configurable; default shutdown soon after last request.</li>
+<li><strong>Disk is ephemeral, period.</strong> Fresh disk on every wake; same on
+eviction. Disk snapshots &quot;coming soon&quot;.</li>
+<li><strong>No instance-lifetime guarantee.</strong> Shutdown = SIGTERM, then SIGKILL
+after <strong>15 minutes</strong> — a generous graceful-snapshot window. Instance may
+be rebooted elsewhere; plan for involuntary restarts with state loss.</li>
+<li>Architecture: <strong>linux/amd64 only</strong>.</li>
+</ul>
+<h3>Outbound networking (bridge transport)</h3>
+<ul>
+<li><strong>Internet access is on by default</strong> — a container process can open an
+outbound <code>wss://</code> (port 443) to any public hostname, including a
+Worker&#39;s public URL that forwards/attaches the WS to a Durable Object.</li>
+<li>Controls: <code>enableInternet=false</code>, <code>allowedHosts</code> / <code>deniedHosts</code>;
+with internet off only ports 80/443 + Cloudflare DNS are reachable;
+programmable <code>outbound</code> handlers intercept ports 80/443 only.</li>
+<li>Container→Worker <strong>hostname-binding path (2026-03-26) is HTTP-only</strong>;
+WebSocket upgrade over it is UNVERIFIED — use the public <code>wss://</code>
+egress route for the bridge.</li>
+<li>Inbound WS into a container works via the Container class&#39;s default
+<code>fetch</code> forwarding.</li>
+</ul>
+<h2>Durable Objects</h2>
+<ul>
+<li>Requests: 1M/mo incl., then $0.15/M. Incoming WS messages billed 20:1.</li>
+<li>Duration: 400k GB-s/mo incl., then $12.50/M GB-s.</li>
+<li><strong>WebSocket Hibernation: zero duration charges while hibernating with
+open connections</strong>; each WS connection = one billable request. This is
+the economic core of &quot;thousands of idle agents cost ~nothing&quot;.</li>
+<li>SQLite-backed DO storage (billing live since Jan 2026): reads 25B/mo
+incl. then $0.001/M rows; writes 50M/mo incl. then $1.00/M rows;
+storage 5 GB-mo incl. then <strong>$0.20/GB-mo</strong>. <strong>Max 10 GB per DO.</strong></li>
+<li>DO count unlimited; 500 DO classes/account.</li>
+</ul>
+<h2>D1</h2>
+<ul>
+<li><strong>Max 10 GB per database</strong>; 50,000 databases/account (Paid).</li>
+<li>Reads 25B/mo incl. then $0.001/M rows; writes 50M/mo incl. then
+$1.00/M rows; storage 5 GB incl. then <strong>$0.75/GB-mo</strong> (note: 3.75×
+DO-SQLite storage price).</li>
+<li>Max query/batch duration 30 s.</li>
+<li><strong>Read replication: still public beta (since 2025-04), NOT GA.</strong>
+Sessions API via Worker binding only; replicas free, billing unchanged.</li>
+</ul>
+<h2>Workers (Paid)</h2>
+<ul>
+<li>CPU time 30 s/request default, configurable to <strong>5 min</strong> (idle/IO time
+excluded).</li>
+<li><strong>No wall-clock limit on streaming HTTP responses (SSE)</strong> while client
+stays connected. Cron/alarm/queue handlers cap at 15 min.</li>
+<li>128 MB per isolate; max 6 simultaneous outbound connections awaiting
+headers (established streams excluded).</li>
+<li>Practical: isolate eviction on deploy can drop long SSE streams —
+client reconnect logic is mandatory anyway.</li>
+</ul>
+<h2>R2</h2>
+<ul>
+<li>Storage $0.015/GB-mo (Standard); IA $0.01 + $0.01/GB retrieval.</li>
+<li>Class A $4.50/M, Class B $0.36/M. <strong>Egress free.</strong></li>
+<li>Free tier: 10 GB-mo, 1M Class A, 10M Class B.</li>
+</ul>
+<h2>Unverified / not documented</h2>
+<ul>
+<li>Per-plan tiering of container concurrency limits (one published set;
+more via support only).</li>
+<li>WS upgrade over container→Worker hostname binding (HTTP-only per
+changelog).</li>
+<li>arm64 container support (docs: build amd64; no arm64 statement).</li>
+<li>Explicit max-instance count (only vCPU/memory/disk caps).</li>
+</ul>
+<h2>Sources</h2>
+<p>Containers <a href="https://developers.cloudflare.com/containers/pricing/">pricing</a>
+· <a href="https://developers.cloudflare.com/containers/platform-details/limits/">limits</a>
+· <a href="https://developers.cloudflare.com/containers/faq/">FAQ</a>
+· <a href="https://developers.cloudflare.com/containers/platform-details/outbound-traffic/">outbound traffic</a>
+· <a href="https://developers.cloudflare.com/changelog/post/2026-04-13-containers-sandbox-ga/">GA changelog 2026-04-13</a>
+· <a href="https://developers.cloudflare.com/changelog/post/2026-03-26-outbound-workers/">outbound Workers changelog 2026-03-26</a>
+· DO <a href="https://developers.cloudflare.com/durable-objects/platform/pricing/">pricing</a>
+· <a href="https://developers.cloudflare.com/durable-objects/platform/limits/">limits</a>
+· D1 <a href="https://developers.cloudflare.com/d1/platform/pricing/">pricing</a>
+· <a href="https://developers.cloudflare.com/d1/platform/limits/">limits</a>
+· <a href="https://developers.cloudflare.com/d1/best-practices/read-replication/">read replication</a>
+· Workers <a href="https://developers.cloudflare.com/workers/platform/limits/">limits</a>
+· R2 <a href="https://developers.cloudflare.com/r2/pricing/">pricing</a>
+· <a href="https://developers.cloudflare.com/containers/examples/websocket/">WS-to-container example</a></p>
+
+<hr><p style="font-size:12px;color:#59636e">Generated 2026-06-10 from <code>arx@docs/arx-cf-design</code> docs/iterations/2026-06-10-arx-cf-design/</p>
+</article></body></html>
