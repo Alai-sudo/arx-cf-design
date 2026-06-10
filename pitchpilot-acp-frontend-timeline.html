@@ -97,15 +97,16 @@ footer {
   <div class="eyebrow">PitchPilot Iteration</div>
   <h1>ACP Frontend Timeline</h1>
   <p class="lead">
-    Frontend refactor for ACP-native agent interaction: chat messages, agent actions,
-    run lifecycle, and assistant-produced files/images now flow through one normalized timeline.
+    ACP-native agent interaction for PitchPilot: chat messages, agent actions,
+    run lifecycle, assistant-produced files/images, and user image attachments now
+    flow through normalized ACP surfaces.
   </p>
 
   <div class="meta">
     <span class="pill">Date: 2026-06-10</span>
     <span class="pill">Branch: feat/acp-frontend-timeline</span>
     <span class="pill">PR: pitchpilot-cf #163</span>
-    <span class="pill">Commit: be5eb22</span>
+    <span class="pill">Commit: 1081e72</span>
   </div>
 
   <section>
@@ -115,7 +116,8 @@ footer {
       <li>Refactored <code>useDeckTimeline</code> so legacy callbacks are derived from normalized events instead of hand-mapped separately.</li>
       <li>Mapped ACP <code>agent_message_chunk</code> content arrays into conversational text plus separate file/image cards.</li>
       <li>Rendered ACP file/image content through the existing ChatPanel file-card path, including inline image previews for direct URLs or data URLs.</li>
-      <li>Preserved existing user upload UI and the current <code>/send</code> attachment payload behavior.</li>
+      <li>Converted persisted user chat image attachments into ACP <code>image</code> prompt blocks before launching the sandbox agent.</li>
+      <li>Preserved existing user upload UI, message storage shape, and legacy stdin engine behavior.</li>
     </ul>
   </section>
 
@@ -125,6 +127,9 @@ footer {
       <li><span class="status-ok">Passed</span>: <code>node --experimental-transform-types scripts/test-agent-timeline.mjs</code></li>
       <li><span class="status-ok">Passed</span>: <code>npm run typecheck --workspace=@pp/web</code></li>
       <li><span class="status-ok">Passed</span>: <code>npm run build --workspace=@pp/web</code></li>
+      <li><span class="status-ok">Passed</span>: <code>npm run typecheck --workspace=@pp/api</code></li>
+      <li><span class="status-ok">Passed</span>: <code>node --check containers/oasis/pp-cli/bin/pp-run-agent.mjs</code></li>
+      <li><span class="status-ok">Passed</span>: <code>node --check containers/oasis/pp-cli/lib/adapters/acp.mjs</code></li>
       <li><span class="status-warn">Warning</span>: Vite still reports existing large chunks for the app bundle and <code>domToPptx.js</code>.</li>
     </ul>
   </section>
@@ -132,10 +137,10 @@ footer {
   <section>
     <h2>Known Boundary</h2>
     <p>
-      This pass is frontend-first. It displays incoming ACP file/image blocks and keeps
-      the existing user attachment send path intact. A backend follow-up is still needed
-      if persisted user attachments must be converted into native ACP prompt content
-      blocks before launching the sandbox agent.
+      The implemented backend conversion currently applies to persisted chat image
+      attachments, which are the only MIME types accepted by the chat attachment upload
+      endpoint. General non-image files continue to use the existing context-file and
+      <code>[REF:file]</code> mechanisms.
     </p>
   </section>
 
